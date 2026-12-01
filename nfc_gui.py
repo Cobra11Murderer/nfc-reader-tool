@@ -14,11 +14,18 @@ import sys
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from tkinter import ttk, scrolledtext, simpledialog, messagebox, filedialog
 
 import app_settings
 import card_library
 from nfc_protocol import NfcReader, NfcDeviceError, parse_card_info
+
+DONATE_URL = (
+    "https://www.paypal.com/donate/?business=XVM2FPJGKNFW6&no_recurring=0"
+    "&item_name=Thank+you+for+your+support.+This+will+inspire+me+to+continue"
+    "+working+to+add+more+programs+and+features&currency_code=USD"
+)
 
 
 def _resource_path(name: str) -> str:
@@ -119,7 +126,11 @@ class App(tk.Tk):
             toggles, text="Live Watch", variable=self.watch_var, command=self.on_toggle_watch,
             state="disabled",
         )
-        self.watch_check.pack(side="left")
+        self.watch_check.pack(side="left", padx=(10, 0))
+
+        ttk.Button(
+            toggles, text="\U0001F49B Donate", command=self.on_donate,
+        ).pack(side="left", padx=(10, 0))
 
         self.progress = ttk.Progressbar(self, mode="indeterminate")
 
@@ -555,6 +566,10 @@ class App(tk.Tk):
         if self._last_uid:
             self._copy_to_clipboard(self._last_uid)
             self._log(f"Copied UID {self._last_uid} to clipboard.")
+
+    def on_donate(self) -> None:
+        webbrowser.open(DONATE_URL)
+        self._log("Opened the donate page in your browser.")
 
     # ---- live watch -----------------------------------------------------------
 

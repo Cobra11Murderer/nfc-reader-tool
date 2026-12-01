@@ -1,5 +1,7 @@
 # NFC Reader Tool
 
+[![Donate](https://img.shields.io/badge/Donate-PayPal-blue.svg?logo=paypal)](https://www.paypal.com/donate/?business=XVM2FPJGKNFW6&no_recurring=0&item_name=Thank+you+for+your+support.+This+will+inspire+me+to+continue+working+to+add+more+programs+and+features&currency_code=USD)
+
 A clean, English, straightforward Windows GUI for a cheap Chinese USB NFC
 reader/programmer (sold as **nfctools** / **NFC-X** / **NFC ultra**, USB
 `VID_0483:PID_4343`, manufacturer string `CYBDZKJ-BSJ`). The vendor's own
