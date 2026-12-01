@@ -47,6 +47,7 @@ class App(tk.Tk):
         "accent_fg": "#ffffff", "danger": "#dc2626", "danger_fg": "#ffffff",
         "card_bg": "#ffffff", "header_bg": "#111827", "header_fg": "#ffffff",
         "pill_ok_bg": "#dcfce7", "pill_bad_bg": "#fee2e2", "pill_neutral_bg": "#e5e7eb",
+        "border": "#d1d5db",
     }
     _dark_palette = {
         "bg": "#1f2328", "fg": "#e5e7eb", "entry_bg": "#2d333b", "hint_fg": "#9ca3af",
@@ -56,6 +57,7 @@ class App(tk.Tk):
         "accent_fg": "#ffffff", "danger": "#ef4444", "danger_fg": "#ffffff",
         "card_bg": "#262b32", "header_bg": "#111417", "header_fg": "#f3f4f6",
         "pill_ok_bg": "#14331f", "pill_bad_bg": "#3a1414", "pill_neutral_bg": "#2d333b",
+        "border": "#3a3f46",
     }
 
     def __init__(self) -> None:
@@ -163,15 +165,22 @@ class App(tk.Tk):
         )
         self.result_label.pack(fill="x")
 
-        self.notebook = ttk.Notebook(self)
-        self.notebook.pack(fill="both", expand=True, padx=16, pady=(8, 16))
+        tab_bar = ttk.Frame(self)
+        tab_bar.pack(fill="x", padx=16, pady=(8, 0))
 
-        read_tab = ttk.Frame(self.notebook)
-        library_tab = ttk.Frame(self.notebook)
-        log_tab = ttk.Frame(self.notebook)
-        self.notebook.add(read_tab, text="  Read & Clone  ")
-        self.notebook.add(library_tab, text="  Card Library  ")
-        self.notebook.add(log_tab, text="  Log  ")
+        tab_body = ttk.Frame(self)
+        tab_body.pack(fill="both", expand=True, padx=16, pady=(0, 16))
+
+        read_tab = ttk.Frame(tab_body)
+        library_tab = ttk.Frame(tab_body)
+        log_tab = ttk.Frame(tab_body)
+        self._tab_frames = {"read": read_tab, "library": library_tab, "log": log_tab}
+        self._tab_buttons: dict[str, ttk.Button] = {}
+        for key, label in [("read", "Read & Clone"), ("library", "Card Library"), ("log", "Log")]:
+            btn = ttk.Button(tab_bar, text=label, command=lambda k=key: self._show_tab(k))
+            btn.pack(side="left", padx=(0 if key == "read" else 6, 0))
+            self._tab_buttons[key] = btn
+        self._active_tab = "read"
 
         hint = ttk.Label(
             read_tab,
@@ -339,6 +348,18 @@ class App(tk.Tk):
         self.log.pack(fill="both", expand=True)
         self.log.configure(state="disabled")
 
+        self._show_tab("read")
+
+    def _show_tab(self, key: str) -> None:
+        self._active_tab = key
+        for name, frame in self._tab_frames.items():
+            if name == key:
+                frame.pack(fill="both", expand=True)
+            else:
+                frame.pack_forget()
+        for name, btn in self._tab_buttons.items():
+            btn.configure(style="Accent.TButton" if name == key else "TButton")
+
     def _set_status(self, text: str, ok: bool | None) -> None:
         self.status_var_text = text
         self._status_ok = ok
@@ -368,7 +389,11 @@ class App(tk.Tk):
         p = self._dark_palette if dark else self._light_palette
         style = ttk.Style(self)
         style.theme_use("clam")
-        style.configure(".", background=p["bg"], foreground=p["fg"], fieldbackground=p["entry_bg"], font=("Segoe UI", 10))
+        style.configure(
+            ".", background=p["bg"], foreground=p["fg"], fieldbackground=p["entry_bg"],
+            font=("Segoe UI", 10), bordercolor=p["bg"], lightcolor=p["bg"], darkcolor=p["bg"],
+            troughcolor=p["bg"], focuscolor=p["bg"],
+        )
         style.configure("TFrame", background=p["bg"])
         style.configure("TLabel", background=p["bg"], foreground=p["fg"])
         style.configure(
@@ -411,25 +436,30 @@ class App(tk.Tk):
             darkcolor=[("active", p["danger"]), ("disabled", p["btn_bg"])],
             foreground=[("disabled", p["hint_fg"])],
         )
-        style.configure("TLabelframe", background=p["card_bg"], foreground=p["fg"], relief="flat", borderwidth=1)
-        style.configure("TLabelframe.Label", background=p["card_bg"], foreground=p["fg"], font=("Segoe UI", 10, "bold"))
-        style.configure("TCheckbutton", background=p["bg"], foreground=p["fg"])
-        style.configure("TEntry", fieldbackground=p["entry_bg"], foreground=p["fg"], insertcolor=p["fg"])
-        style.configure("TScrollbar", background=p["btn_bg"], troughcolor=p["bg"])
-        style.configure("TProgressbar", background=p["accent"], troughcolor=p["bg"])
-        style.configure("Hint.TLabel", background=p["card_bg"], foreground=p["hint_fg"])
-        style.configure("HintRoot.TLabel", background=p["bg"], foreground=p["hint_fg"])
-        style.configure("TNotebook", background=p["bg"], borderwidth=0)
         style.configure(
-            "TNotebook.Tab", background=p["btn_bg"], foreground=p["fg"],
-            padding=(14, 8), borderwidth=0,
+            "TLabelframe", background=p["card_bg"], foreground=p["fg"], relief="flat",
+            borderwidth=1, bordercolor=p["border"], lightcolor=p["border"], darkcolor=p["border"],
+        )
+        style.configure("TLabelframe.Label", background=p["card_bg"], foreground=p["fg"], font=("Segoe UI", 10, "bold"))
+        style.configure(
+            "TCheckbutton", background=p["bg"], foreground=p["fg"],
+            indicatorbackground=p["entry_bg"], indicatorforeground=p["accent_fg"],
+            indicatorrelief="flat", focuscolor=p["bg"],
+            bordercolor=p["bg"], lightcolor=p["bg"], darkcolor=p["bg"],
         )
         style.map(
-            "TNotebook.Tab",
-            background=[("selected", p["accent"])],
-            foreground=[("selected", p["accent_fg"])],
+            "TCheckbutton",
+            indicatorbackground=[("selected", p["accent"]), ("!selected", p["entry_bg"])],
+            background=[("active", p["bg"])],
         )
-
+        style.configure(
+            "TEntry", fieldbackground=p["entry_bg"], foreground=p["fg"], insertcolor=p["fg"],
+            bordercolor=p["border"], lightcolor=p["entry_bg"], darkcolor=p["entry_bg"],
+        )
+        style.configure("TScrollbar", background=p["btn_bg"], troughcolor=p["bg"], bordercolor=p["bg"], arrowcolor=p["fg"])
+        style.configure("TProgressbar", background=p["accent"], troughcolor=p["bg"], bordercolor=p["bg"])
+        style.configure("Hint.TLabel", background=p["card_bg"], foreground=p["hint_fg"])
+        style.configure("HintRoot.TLabel", background=p["bg"], foreground=p["hint_fg"])
         self.configure(background=p["bg"])
         self._header_frame.configure(background=p["bg"])
         for w in self._header_frame.winfo_children():
