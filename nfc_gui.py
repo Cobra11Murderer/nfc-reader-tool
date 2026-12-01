@@ -20,7 +20,10 @@ import webbrowser
 from tkinter import ttk, scrolledtext, simpledialog, messagebox, filedialog
 
 import app_settings
+import app_tray
 import card_library
+import device_config
+import i18n
 from nfc_protocol import NfcReader, NfcDeviceError, parse_card_info
 from version import __version__ as APP_VERSION
 
@@ -103,6 +106,7 @@ class App(tk.Tk):
         self.title("NFC Reader Tool")
 
         self._settings = app_settings.load_settings()
+        i18n.set_language(self._settings.get("language", "en"))
         self.geometry(self._settings.get("geometry", "720x820"))
         self.minsize(600, 580)
 
@@ -121,14 +125,22 @@ class App(tk.Tk):
         self._watch_stop = threading.Event()
         self._watch_thread: threading.Thread | None = None
         self._update_info: dict | None = None
+        self._full_dump: dict | None = None
+        self._batch_stop = threading.Event()
+        self._batch_thread: threading.Thread | None = None
+        self._last_card_type: str | None = None
+        self._tray = app_tray.AppTray(_resource_path("app_icon.ico"), self._tray_show, self._tray_quit)
 
         self._build_ui()
-        self._set_status("Not connected", ok=None)
+        self._set_status(i18n.tr("not_connected"), ok=None)
         self._refresh_library_list()
         self.dark_mode_var.set(bool(self._settings.get("dark_mode", False)))
         self._apply_theme(self.dark_mode_var.get())
         self.protocol("WM_DELETE_WINDOW", self._on_window_close)
+        self.bind("<Unmap>", self._on_unmap)
         self._check_updates_on_startup()
+        if self._settings.get("minimize_to_tray") and app_tray.TRAY_AVAILABLE:
+            self._tray.start()
 
     # ---- UI ---------------------------------------------------------------
 
@@ -157,6 +169,13 @@ class App(tk.Tk):
         )
         self.status_pill.pack(side="top", anchor="e")
 
+        self.type_badge_var = tk.StringVar(value="")
+        self.type_badge = tk.Label(
+            right_box, textvariable=self.type_badge_var, font=("Segoe UI", 9, "bold"),
+            padx=8, pady=2,
+        )
+        # packed only once a card type is known -- see _set_type_badge()
+
         toggles = ttk.Frame(right_box)
         toggles.pack(side="top", anchor="e", pady=(8, 0))
         self.dark_mode_var = tk.BooleanVar(value=False)
@@ -176,6 +195,18 @@ class App(tk.Tk):
 
         ttk.Button(
             toggles, text="\U0001F49B Donate", command=self.on_donate,
+        ).pack(side="left", padx=(10, 0))
+
+        self.lang_var = tk.StringVar(value=i18n.get_language())
+        lang_box = ttk.Combobox(
+            toggles, textvariable=self.lang_var, state="readonly", width=9,
+            values=list(i18n.LANGUAGES.keys()),
+        )
+        lang_box.pack(side="left", padx=(10, 0))
+        lang_box.bind("<<ComboboxSelected>>", self.on_change_language)
+
+        ttk.Button(
+            toggles, text="⚙ Settings...", command=self.on_open_settings,
         ).pack(side="left", padx=(10, 0))
 
         self.update_btn = ttk.Button(
@@ -222,10 +253,18 @@ class App(tk.Tk):
 
         read_tab = ttk.Frame(tab_body)
         library_tab = ttk.Frame(tab_body)
+        dump_tab = ttk.Frame(tab_body)
+        editor_tab = ttk.Frame(tab_body)
         log_tab = ttk.Frame(tab_body)
-        self._tab_frames = {"read": read_tab, "library": library_tab, "log": log_tab}
+        self._tab_frames = {
+            "read": read_tab, "library": library_tab, "dump": dump_tab,
+            "editor": editor_tab, "log": log_tab,
+        }
         self._tab_buttons: dict[str, ttk.Button] = {}
-        for key, label in [("read", "Read & Clone"), ("library", "Card Library"), ("log", "Log")]:
+        for key, label in [
+            ("read", "Read & Clone"), ("library", "Card Library"),
+            ("dump", "Full Dump & Keys"), ("editor", "Block Editor"), ("log", "Log"),
+        ]:
             btn = ttk.Button(tab_bar, text=label, command=lambda k=key: self._show_tab(k))
             btn.pack(side="left", padx=(0 if key == "read" else 6, 0))
             self._tab_buttons[key] = btn
@@ -294,6 +333,19 @@ class App(tk.Tk):
             ),
         )
         clone_hint.grid(row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
+        batch_row = ttk.Frame(clone)
+        batch_row.grid(row=4, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        self.batch_var = tk.BooleanVar(value=False)
+        self.batch_check = ttk.Checkbutton(
+            batch_row, text="Batch Clone Mode (stamp the stored UID onto card after card)",
+            variable=self.batch_var, command=self.on_toggle_batch, state="disabled",
+        )
+        self.batch_check.pack(side="left")
+        self.batch_status_var = tk.StringVar(value="")
+        ttk.Label(clone, textvariable=self.batch_status_var, style="Hint.TLabel").grid(
+            row=5, column=0, columnspan=3, sticky="w", pady=(2, 0)
+        )
 
         erase = ttk.LabelFrame(read_tab, text="  ⚠  Erase / format card  ", padding=12)
         erase.pack(fill="x", pady=(10, 0))
@@ -364,6 +416,11 @@ class App(tk.Tk):
         )
         self.lib_delete_btn.pack(side="left", padx=6)
 
+        self.lib_save_full_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            lib_btns, text="Include full dump", variable=self.lib_save_full_var,
+        ).pack(side="left", padx=(12, 0))
+
         lib_btns2 = ttk.Frame(library)
         lib_btns2.pack(fill="x", pady=(6, 0))
 
@@ -373,6 +430,13 @@ class App(tk.Tk):
         ttk.Button(
             lib_btns2, text="\U0001F4E5 Import Library...", command=self.on_library_import
         ).pack(side="left", padx=6)
+        ttk.Button(
+            lib_btns2, text="\U0001F4CA Export CSV...", command=self.on_library_export_csv
+        ).pack(side="left", padx=6)
+        ttk.Button(
+            lib_btns2, text="\U0001F5A8 Print Labels...", command=self.on_library_print_labels
+        ).pack(side="left", padx=6)
+        # (handlers for these two live near the other library on_* methods below)
 
         self.library_details = tk.Text(
             library, height=6, font=("Consolas", 9), wrap="word", state="disabled",
@@ -390,6 +454,98 @@ class App(tk.Tk):
                 "so you can restore it onto a blank card later without the "
                 "original present. A read-only sector-0 snapshot is kept for your "
                 "records when available, but is not restorable."
+            ),
+        ).pack(fill="x", pady=(8, 0))
+
+        # ---- Full Dump & Keys tab ------------------------------------------
+        dump_frame = ttk.LabelFrame(dump_tab, text="  \U0001F4BF  Full card dump (all 16 sectors)  ", padding=12)
+        dump_frame.pack(fill="x")
+
+        dump_btns = ttk.Frame(dump_frame)
+        dump_btns.pack(fill="x")
+        self.dump_read_btn = ttk.Button(
+            dump_btns, text="\U0001F4E5 Read Full Card Dump", style="Accent.TButton",
+            command=self.on_dump_read, state="disabled",
+        )
+        self.dump_read_btn.pack(side="left", padx=(0, 6))
+        self.dump_restore_btn = ttk.Button(
+            dump_btns, text="\U0001F4E4 Restore Dump to Card", command=self.on_dump_restore, state="disabled",
+        )
+        self.dump_restore_btn.pack(side="left", padx=6)
+        self.dump_save_lib_btn = ttk.Button(
+            dump_btns, text="\U0001F4BE Save Dump to Library...", command=self.on_dump_save_to_library, state="disabled",
+        )
+        self.dump_save_lib_btn.pack(side="left", padx=6)
+
+        self.dump_status_var = tk.StringVar(value="No dump read yet.")
+        ttk.Label(dump_frame, textvariable=self.dump_status_var, style="Hint.TLabel").pack(anchor="w", pady=(8, 0))
+
+        dump_list_frame = ttk.Frame(dump_frame)
+        dump_list_frame.pack(fill="both", expand=True, pady=(8, 0))
+        self.dump_listbox = tk.Listbox(dump_list_frame, height=10, font=("Consolas", 9), borderwidth=0, highlightthickness=1)
+        self.dump_listbox.pack(side="left", fill="both", expand=True)
+        dump_scroll = ttk.Scrollbar(dump_list_frame, orient="vertical", command=self.dump_listbox.yview)
+        dump_scroll.pack(side="left", fill="y")
+        self.dump_listbox.configure(yscrollcommand=dump_scroll.set)
+
+        ttk.Label(
+            dump_frame, style="Hint.TLabel", wraplength=600, justify="left",
+            text=(
+                "Reads every sector, trying backdoor access first and falling back "
+                "to a small dictionary of common MIFARE Classic keys per sector so "
+                "the key actually in use on each sector is shown below. Restoring "
+                "writes every sector's data and trailer back (block 0's UID is left "
+                "alone -- use the Read & Clone tab for that). Unverified against a "
+                "card using non-default, non-dictionary keys on real hardware."
+            ),
+        ).pack(fill="x", pady=(8, 0))
+
+        # ---- Block Editor tab ----------------------------------------------
+        editor_frame = ttk.LabelFrame(editor_tab, text="  \U0001F527  Raw block editor  ", padding=12)
+        editor_frame.pack(fill="x")
+
+        editor_row = ttk.Frame(editor_frame)
+        editor_row.pack(fill="x")
+        ttk.Label(editor_row, text="Block #:").pack(side="left")
+        self.editor_block_var = tk.StringVar(value="0")
+        ttk.Entry(editor_row, textvariable=self.editor_block_var, width=5).pack(side="left", padx=(4, 10))
+        ttk.Label(editor_row, text="Key A/B (hex, 6 bytes):").pack(side="left")
+        self.editor_key_var = tk.StringVar(value="FFFFFFFFFFFF")
+        ttk.Entry(editor_row, textvariable=self.editor_key_var, width=16).pack(side="left", padx=(4, 10))
+        ttk.Label(editor_row, text="Key type:").pack(side="left")
+        self.editor_keytype_var = tk.StringVar(value="2 (backdoor)")
+        ttk.Combobox(
+            editor_row, textvariable=self.editor_keytype_var, state="readonly", width=14,
+            values=["2 (backdoor)", "1 (normal)"],
+        ).pack(side="left", padx=(4, 0))
+
+        editor_btns = ttk.Frame(editor_frame)
+        editor_btns.pack(fill="x", pady=(8, 0))
+        self.editor_read_btn = ttk.Button(
+            editor_btns, text="Read Block", command=self.on_editor_read, state="disabled",
+        )
+        self.editor_read_btn.pack(side="left", padx=(0, 6))
+        self.editor_write_btn = ttk.Button(
+            editor_btns, text="Write Block", style="Danger.TButton", command=self.on_editor_write, state="disabled",
+        )
+        self.editor_write_btn.pack(side="left", padx=6)
+
+        ttk.Label(editor_frame, text="16 bytes, hex (32 characters):").pack(anchor="w", pady=(8, 0))
+        self.editor_hex_var = tk.StringVar(value="")
+        ttk.Entry(editor_frame, textvariable=self.editor_hex_var, font=("Consolas", 10)).pack(fill="x", pady=(2, 0))
+
+        self.editor_status_var = tk.StringVar(value="")
+        ttk.Label(editor_frame, textvariable=self.editor_status_var, style="Hint.TLabel").pack(anchor="w", pady=(6, 0))
+
+        ttk.Label(
+            editor_frame, style="Hint.TLabel", wraplength=600, justify="left",
+            text=(
+                "Reads or writes any single 16-byte block directly. Block 0 and "
+                "sector trailers (every 4th block) behave specially on magic cards "
+                "-- see the other tabs for the guided flows. Writing arbitrary data "
+                "blocks outside those is unverified on real hardware; some cards "
+                "were observed echoing synthetic data rather than real memory for "
+                "non-zero block reads."
             ),
         ).pack(fill="x", pady=(8, 0))
 
@@ -417,6 +573,19 @@ class App(tk.Tk):
         bg = {True: palette["pill_ok_bg"], False: palette["pill_bad_bg"], None: palette["pill_neutral_bg"]}[ok]
         dot = "●"
         self.status_pill.configure(text=f"{dot} {text}", foreground=fg, background=bg)
+
+    def _set_type_badge(self, type_guess: str | None) -> None:
+        """Shows a small colored badge for the detected card type (MIFARE
+        Classic 1K/4K, Ultralight/NTAG, unknown) next to the status pill."""
+        self._last_card_type = type_guess
+        palette = self._dark_palette if self.dark_mode_var.get() else self._light_palette
+        if not type_guess:
+            self.type_badge.pack_forget()
+            return
+        short = type_guess.split(" (")[0]
+        self.type_badge_var.set(f"\U0001F3F7 {short}")
+        self.type_badge.configure(background=palette["pill_neutral_bg"], foreground=palette["fg"])
+        self.type_badge.pack(side="top", anchor="e", pady=(4, 0))
 
     def _set_result(self, text: str, ok: bool | None) -> None:
         """Updates the always-visible result banner above the tabs, so the
@@ -527,6 +696,11 @@ class App(tk.Tk):
             selectbackground=p["select_bg"], selectforeground=p["select_fg"],
             highlightbackground=p["btn_bg"], highlightcolor=p["btn_bg"],
         )
+        self.dump_listbox.configure(
+            background=p["widget_bg"], foreground=p["widget_fg"],
+            selectbackground=p["select_bg"], selectforeground=p["select_fg"],
+            highlightbackground=p["btn_bg"], highlightcolor=p["btn_bg"],
+        )
         self.library_details.configure(
             background=p["details_bg"], foreground=p["widget_fg"],
             insertbackground=p["widget_fg"], highlightbackground=p["btn_bg"],
@@ -536,6 +710,7 @@ class App(tk.Tk):
         # a card-colored LabelFrame) need the root bg, not the card bg
         self.watch_status_label.configure(style="HintRoot.TLabel")
         self._set_status(self.status_var_text, self._status_ok)
+        self._set_type_badge(self._last_card_type)
         fg = {True: p["status_ok"], False: p["status_bad"], None: p["fg"]}[self._result_ok]
         bg = {True: p["pill_ok_bg"], False: p["pill_bad_bg"], None: p["bg"]}[self._result_ok]
         self.result_label.configure(foreground=fg, background=bg)
@@ -592,10 +767,11 @@ class App(tk.Tk):
     def _set_buttons_enabled(self, enabled: bool) -> None:
         connected = self._reader is not None and self._reader.is_open
         watching = self.watch_var.get()
-        # While Live Watch is running, lock out manual actions that would
-        # fight it for the device -- Disconnect stays available as an escape
-        # hatch (it stops the watch first).
-        active = enabled and connected and not watching
+        batching = self.batch_var.get()
+        # While Live Watch or Batch Clone is running, lock out manual actions
+        # that would fight it for the device -- Disconnect stays available as
+        # an escape hatch (it stops them first).
+        active = enabled and connected and not watching and not batching
         self.connect_btn.configure(state=("disabled" if connected or not enabled else "normal"))
         self.disconnect_btn.configure(state=("normal" if connected and enabled else "disabled"))
         self.read_btn.configure(state=("normal" if active else "disabled"))
@@ -612,7 +788,14 @@ class App(tk.Tk):
         self.lib_rename_btn.configure(state=("normal" if enabled and has_selection else "disabled"))
         self.lib_copy_btn.configure(state=("normal" if enabled and has_selection else "disabled"))
         self.lib_delete_btn.configure(state=("normal" if enabled and has_selection else "disabled"))
-        self.watch_check.configure(state=("normal" if connected and enabled else "disabled"))
+        self.watch_check.configure(state=("normal" if connected and enabled and not batching else "disabled"))
+        can_batch = connected and enabled and not watching and self._cloned_block0 is not None
+        self.batch_check.configure(state=("normal" if can_batch or batching else "disabled"))
+        self.dump_read_btn.configure(state=("normal" if active else "disabled"))
+        self.dump_restore_btn.configure(state=("normal" if active and self._full_dump else "disabled"))
+        self.dump_save_lib_btn.configure(state=("normal" if enabled and self._full_dump else "disabled"))
+        self.editor_read_btn.configure(state=("normal" if active else "disabled"))
+        self.editor_write_btn.configure(state=("normal" if active else "disabled"))
 
     def on_connect(self) -> None:
         def work():
@@ -634,6 +817,9 @@ class App(tk.Tk):
         if self.watch_var.get():
             self.watch_var.set(False)
             self._stop_watch()
+        if self.batch_var.get():
+            self.batch_var.set(False)
+            self._stop_batch()
         if self._reader is not None:
             self._reader.close()
             self._reader = None
@@ -730,8 +916,10 @@ class App(tk.Tk):
                         last_uid = uid
                         self.after(0, lambda uid=uid, t=info.get("type_guess", "?"): (
                             self._remember_uid(uid),
+                            self._set_type_badge(t),
                             self.watch_status_var.set(f"Live Watch: card present -- UID {uid} ({t})"),
                             self._log(f"[Live Watch] Card detected: UID {uid} ({t})"),
+                            self._tray.notify("Card detected", f"UID {uid} ({t})"),
                         ))
                 else:
                     if last_uid is not None:
@@ -773,6 +961,7 @@ class App(tk.Tk):
                 uid = info.get("uid", "?")
                 type_guess = info.get("type_guess", "?")
                 self.after(0, lambda: self._remember_uid(uid))
+                self.after(0, lambda: self._set_type_badge(type_guess))
                 self.after(0, lambda: self._log(f"Raw card-info bytes: {info['raw']}"))
 
                 sector = reader.read_sector0_default_key()
@@ -992,6 +1181,304 @@ class App(tk.Tk):
 
         self._run_async(work)
 
+    # ---- batch clone mode -----------------------------------------------------
+
+    def on_toggle_batch(self) -> None:
+        if self.batch_var.get():
+            self._start_batch()
+        else:
+            self._stop_batch()
+
+    def _start_batch(self) -> None:
+        reader = self._reader
+        block = self._cloned_block0
+        if reader is None or block is None:
+            self.batch_var.set(False)
+            return
+        self._batch_stop.clear()
+        self._set_buttons_enabled(True)
+        self.batch_status_var.set("Batch mode: remove the source card, then place a blank card...")
+        self._log("Batch Clone Mode started.")
+
+        def loop():
+            count = 0
+            last_uid = None
+            while not self._batch_stop.is_set():
+                try:
+                    current = reader.read_block0()
+                except NfcDeviceError:
+                    current = None
+                if current is None:
+                    self._batch_stop.wait(0.5)
+                    continue
+                uid = current[:4][::-1].hex().upper()
+                if uid == last_uid:
+                    self._batch_stop.wait(0.5)
+                    continue
+                if current == block:
+                    # This is the source card (or one already cloned) -- wait
+                    # for it to be swapped for a different, blank one.
+                    last_uid = uid
+                    self._batch_stop.wait(0.5)
+                    continue
+                last_uid = uid
+                ok = reader.write_block0(block)
+                readback = reader.read_block0() if ok else None
+                if ok and readback == block:
+                    count += 1
+                    self.after(0, lambda c=count, u=uid: (
+                        self.batch_status_var.set(f"Batch mode: {c} card(s) cloned. Place the next blank card..."),
+                        self._log(f"[Batch] Cloned card (was UID {u}) -- #{c} done."),
+                    ))
+                else:
+                    self.after(0, lambda u=uid: self._log(f"[Batch] Write failed on card UID {u} -- skipping."))
+                self._batch_stop.wait(1.0)
+
+        self._batch_thread = threading.Thread(target=loop, daemon=True)
+        self._batch_thread.start()
+
+    def _stop_batch(self) -> None:
+        self._batch_stop.set()
+        self.batch_status_var.set("")
+        self._set_buttons_enabled(True)
+        if self._batch_thread is not None:
+            self._log("Batch Clone Mode stopped.")
+        self._batch_thread = None
+
+    # ---- full card dump / restore / block editor -------------------------------
+
+    def on_dump_read(self) -> None:
+        reader = self._reader
+        if reader is None:
+            return
+
+        def work():
+            try:
+                self.after(0, lambda: self._log("Reading full card dump (16 sectors)..."))
+
+                def progress(sector, ok, key):
+                    keytxt = key.hex().upper() if key else "?"
+                    self.after(0, lambda sector=sector, ok=ok, keytxt=keytxt: self._log(
+                        f"  sector {sector:>2}: {'OK' if ok else 'FAILED'} (key {keytxt})"
+                    ))
+
+                result = reader.dump_card_1k(progress=progress)
+                self._full_dump = result["sectors"]
+                self.after(0, self._refresh_dump_list)
+                if result["ok"]:
+                    self.after(0, lambda: self._set_result(f"Full dump read: all {len(result['sectors'])} sectors.", ok=True))
+                    self.after(0, lambda: self.dump_status_var.set("Dump complete -- all sectors read."))
+                else:
+                    failed = result["sectors_failed"]
+                    self.after(0, lambda: self._set_result(
+                        f"Dump partial -- sectors {failed} could not be read (unknown key).", ok=False
+                    ))
+                    self.after(0, lambda: self.dump_status_var.set(f"Dump incomplete: sectors {failed} failed."))
+            except NfcDeviceError as e:
+                self.after(0, lambda: self._set_result(f"Error: {e}", ok=False))
+
+        self._run_async(work)
+
+    def _refresh_dump_list(self) -> None:
+        self.dump_listbox.delete(0, "end")
+        if not self._full_dump:
+            return
+        for sector in sorted(self._full_dump):
+            info = self._full_dump[sector]
+            keytxt = info["key"].hex().upper() if info["key"] else "unknown"
+            self.dump_listbox.insert("end", f"Sector {sector:>2}  --  key {keytxt}")
+        self._set_buttons_enabled(not self._busy)
+
+    def on_dump_restore(self) -> None:
+        reader = self._reader
+        if reader is None or not self._full_dump:
+            return
+        if not messagebox.askyesno(
+            "Confirm restore",
+            f"Write all {len(self._full_dump)} saved sectors to the card now on the reader? "
+            "This overwrites its current data and keys.",
+        ):
+            return
+
+        def work():
+            try:
+                self.after(0, lambda: self._log("Restoring full dump to card..."))
+
+                def progress(sector, ok):
+                    self.after(0, lambda sector=sector, ok=ok: self._log(
+                        f"  sector {sector:>2}: {'OK' if ok else 'FAILED'}"
+                    ))
+
+                result = reader.restore_card_1k(self._full_dump, progress=progress)
+                if result["ok"]:
+                    self.after(0, lambda: self._set_result("Full dump restored and verified.", ok=True))
+                else:
+                    failed = result["sectors_failed"]
+                    self.after(0, lambda: self._set_result(f"Restore PARTIALLY failed -- sectors {failed}.", ok=False))
+            except NfcDeviceError as e:
+                self.after(0, lambda: self._set_result(f"Error: {e}", ok=False))
+
+        self._run_async(work)
+
+    def on_dump_save_to_library(self) -> None:
+        if not self._full_dump:
+            return
+        name = simpledialog.askstring("Save Dump to Library", "Name this card:", parent=self)
+        if not name:
+            return
+        block0 = self._full_dump.get(0, {}).get("blocks", bytes(16))[:16]
+        uid = block0[:4][::-1].hex().upper()
+        card_library.add_entry(name, uid, block0, full_dump=self._full_dump)
+        self._log(f"Saved full dump as '{name}' (UID {uid}) to the card library.")
+        self._refresh_library_list()
+
+    def on_editor_read(self) -> None:
+        reader = self._reader
+        if reader is None:
+            return
+        try:
+            block_num = int(self.editor_block_var.get())
+            key = bytes.fromhex(self.editor_key_var.get().strip())
+            if len(key) != 6:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Invalid input", "Block # must be an integer and key must be 6 hex bytes.")
+            return
+        keytype = 2 if self.editor_keytype_var.get().startswith("2") else 1
+
+        def work():
+            try:
+                data = reader._read_blocks(block_num, 1, key_a=key, key_b=key, keytype=keytype)
+                if data is None:
+                    self.after(0, lambda: self._set_result(f"Could not read block {block_num}.", ok=False))
+                    return
+                self.after(0, lambda: self.editor_hex_var.set(data.hex().upper()))
+                self.after(0, lambda: self._set_result(f"Read block {block_num}: {data.hex().upper()}", ok=True))
+            except NfcDeviceError as e:
+                self.after(0, lambda: self._set_result(f"Error: {e}", ok=False))
+
+        self._run_async(work)
+
+    def on_editor_write(self) -> None:
+        reader = self._reader
+        if reader is None:
+            return
+        try:
+            block_num = int(self.editor_block_var.get())
+            key = bytes.fromhex(self.editor_key_var.get().strip())
+            data = bytes.fromhex(self.editor_hex_var.get().strip())
+            if len(key) != 6 or len(data) != 16:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror(
+                "Invalid input", "Block # must be an integer, key must be 6 hex bytes, data must be 16 hex bytes."
+            )
+            return
+        keytype = 2 if self.editor_keytype_var.get().startswith("2") else 1
+        if not messagebox.askyesno(
+            "Confirm write", f"Write {data.hex().upper()} to block {block_num} on the card now on the reader?"
+        ):
+            return
+
+        def work():
+            try:
+                status = reader._write_blocks(block_num, data, key_a=key, key_b=key, keytype=keytype)
+                time.sleep(0.05)
+                readback = reader._read_blocks(block_num, 1, key_a=key, key_b=key, keytype=keytype)
+                if readback == data:
+                    self.after(0, lambda: self._set_result(f"Block {block_num} written and verified.", ok=True))
+                else:
+                    self.after(0, lambda: self._set_result(
+                        f"Write sent (status {status.hex()}) but verification did not match.", ok=False
+                    ))
+            except NfcDeviceError as e:
+                self.after(0, lambda: self._set_result(f"Error: {e}", ok=False))
+
+        self._run_async(work)
+
+    # ---- settings / language / tray --------------------------------------------
+
+    def on_change_language(self, event=None) -> None:
+        i18n.set_language(self.lang_var.get())
+        self._settings["language"] = i18n.get_language()
+        app_settings.save_settings(self._settings)
+        messagebox.showinfo(
+            "Language changed",
+            "The language will fully apply the next time you start the app "
+            "(some labels are set once at startup).",
+        )
+
+    def on_open_settings(self) -> None:
+        win = tk.Toplevel(self)
+        win.title("Settings")
+        win.resizable(False, False)
+        win.transient(self)
+
+        vid, pid = device_config.get_current()
+        frm = ttk.Frame(win, padding=14)
+        frm.pack(fill="both", expand=True)
+
+        ttk.Label(frm, text="USB Vendor ID (hex):").grid(row=0, column=0, sticky="w", pady=4)
+        vid_var = tk.StringVar(value=f"{vid:04X}")
+        ttk.Entry(frm, textvariable=vid_var, width=10).grid(row=0, column=1, sticky="w")
+
+        ttk.Label(frm, text="USB Product ID (hex):").grid(row=1, column=0, sticky="w", pady=4)
+        pid_var = tk.StringVar(value=f"{pid:04X}")
+        ttk.Entry(frm, textvariable=pid_var, width=10).grid(row=1, column=1, sticky="w")
+
+        tray_var = tk.BooleanVar(value=bool(self._settings.get("minimize_to_tray", False)))
+        tray_check = ttk.Checkbutton(frm, text="Minimize to system tray instead of taskbar", variable=tray_var)
+        tray_check.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        if not app_tray.TRAY_AVAILABLE:
+            tray_check.configure(state="disabled")
+            ttk.Label(frm, text="(tray support not available in this build)", style="Hint.TLabel").grid(
+                row=3, column=0, columnspan=2, sticky="w"
+            )
+
+        ttk.Label(
+            frm, style="Hint.TLabel", wraplength=320, justify="left",
+            text="Changing the VID/PID requires reconnecting (and usually restarting the app) to take effect.",
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(10, 0))
+
+        def save_and_close():
+            try:
+                new_vid = int(vid_var.get(), 16)
+                new_pid = int(pid_var.get(), 16)
+            except ValueError:
+                messagebox.showerror("Invalid input", "VID/PID must be hex, e.g. 0483.")
+                return
+            device_config.save_vid_pid(new_vid, new_pid)
+            self._settings["minimize_to_tray"] = tray_var.get()
+            app_settings.save_settings(self._settings)
+            if tray_var.get() and app_tray.TRAY_AVAILABLE:
+                self._tray.start()
+            else:
+                self._tray.stop()
+            self._log("Settings saved.")
+            win.destroy()
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=5, column=0, columnspan=2, sticky="e", pady=(14, 0))
+        ttk.Button(btns, text="Cancel", command=win.destroy).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="Save", style="Accent.TButton", command=save_and_close).pack(side="left")
+
+    def _on_unmap(self, event=None) -> None:
+        if (
+            event is not None and event.widget is self
+            and str(self.state()) == "iconic"
+            and self._settings.get("minimize_to_tray")
+            and app_tray.TRAY_AVAILABLE
+        ):
+            self.withdraw()
+            if self._tray._icon is None:
+                self._tray.start()
+
+    def _tray_show(self) -> None:
+        self.after(0, lambda: (self.deiconify(), self.lift(), self.focus_force()))
+
+    def _tray_quit(self) -> None:
+        self.after(0, self._on_window_close)
+
     # ---- library ------------------------------------------------------------
 
     def _refresh_library_list(self) -> None:
@@ -1050,7 +1537,12 @@ class App(tk.Tk):
                     return
                 uid = block[:4][::-1].hex().upper()
                 sector0 = reader.read_sector0_default_key()
-                card_library.add_entry(name, uid, block, sector0)
+                full_dump = None
+                if self.lib_save_full_var.get():
+                    self.after(0, lambda: self._log("Reading full card dump to include in this save..."))
+                    result = reader.dump_card_1k()
+                    full_dump = result["sectors"]
+                card_library.add_entry(name, uid, block, sector0, full_dump=full_dump)
                 self.after(0, lambda: self._remember_uid(uid))
                 self.after(0, lambda: self._set_result(f"Saved '{name}' (UID {uid}) to the card library.", ok=True))
                 self.after(0, self._refresh_library_list)
@@ -1082,6 +1574,14 @@ class App(tk.Tk):
                 if not ok:
                     self.after(0, lambda: self._set_result("Restore FAILED. Is this a rewritable magic card?", ok=False))
                     return
+                if entry.get("full_dump"):
+                    self.after(0, lambda: self._log("Also restoring the full saved dump (all sectors)..."))
+                    dump = card_library.dump_from_json(entry["full_dump"])
+                    result = reader.restore_card_1k(dump)
+                    if not result["ok"]:
+                        self.after(0, lambda r=result: self._log(
+                            f"Full-dump restore: sectors {r['sectors_failed']} did not verify."
+                        ))
                 readback = reader.read_block0()
                 if readback == block:
                     self.after(0, lambda: self._remember_uid(entry["uid"]))
@@ -1161,6 +1661,32 @@ class App(tk.Tk):
         else:
             messagebox.showwarning("Import Library", "No valid cards were found in that file.")
 
+    def on_library_export_csv(self) -> None:
+        if not self._library:
+            messagebox.showinfo("Export CSV", "The library is empty -- nothing to export.")
+            return
+        dest = filedialog.asksaveasfilename(
+            title="Export Library as CSV",
+            defaultextension=".csv",
+            filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
+            initialfile="card_library.csv",
+        )
+        if not dest:
+            return
+        count = card_library.export_csv(dest)
+        self._log(f"Exported {count} card(s) to {dest}")
+        messagebox.showinfo("Export CSV", f"Exported {count} card(s) to:\n{dest}")
+
+    def on_library_print_labels(self) -> None:
+        html = card_library.render_labels_html(title="NFC Reader Tool -- Card Library")
+        dest = os.path.join(
+            os.environ.get("TEMP", "."), "nfc_reader_tool_labels.html"
+        )
+        with open(dest, "w", encoding="utf-8") as f:
+            f.write(html)
+        webbrowser.open(f"file://{dest}")
+        self._log(f"Opened a print-friendly label sheet: {dest}")
+
     def on_clear(self) -> None:
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
@@ -1168,16 +1694,17 @@ class App(tk.Tk):
 
     def _on_window_close(self) -> None:
         try:
-            app_settings.save_settings({
-                "dark_mode": self.dark_mode_var.get(),
-                "geometry": self.geometry(),
-            })
+            self._settings["dark_mode"] = self.dark_mode_var.get()
+            self._settings["geometry"] = self.geometry()
+            app_settings.save_settings(self._settings)
         except Exception:
             pass
         self.destroy()
 
     def destroy(self) -> None:
         self._watch_stop.set()
+        self._batch_stop.set()
+        self._tray.stop()
         if self._reader is not None:
             self._reader.close()
         super().destroy()

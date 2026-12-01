@@ -35,8 +35,9 @@ from typing import Optional
 
 import hid
 
-VENDOR_ID = 0x0483
-PRODUCT_ID = 0x4343
+import device_config
+
+VENDOR_ID, PRODUCT_ID = device_config.load_vid_pid(0x0483, 0x4343)
 REPORT_LEN = 64
 
 CMD_PING = 0x51
@@ -65,6 +66,25 @@ DEFAULT_SECTOR_TRAILER = bytes.fromhex("ffffffffffff") + bytes.fromhex("ff078069
 
 MIFARE_1K_SECTOR_COUNT = 16
 BLOCKS_PER_SECTOR = 4
+
+# A small dictionary of MIFARE Classic keys seen in the wild (transport
+# default plus several widely-published "common" keys used by access-control
+# vendors). Tried in order when probing a sector whose key isn't known, so a
+# card using one of these doesn't need its key supplied by hand. This is
+# standard, publicly documented information about the MIFARE Classic format,
+# not anything extracted from the vendor tool.
+COMMON_KEYS = [
+    DEFAULT_KEY,
+    ZERO_KEY,
+    bytes.fromhex("a0a1a2a3a4a5"),
+    bytes.fromhex("b0b1b2b3b4b5"),
+    bytes.fromhex("4d3a99c351dd"),
+    bytes.fromhex("1a982c7e459a"),
+    bytes.fromhex("aabbccddeeff"),
+    bytes.fromhex("000000000000"),
+    bytes.fromhex("d3f7d3f7d3f7"),
+    bytes.fromhex("714c5c886e97"),
+]
 
 
 class NfcDeviceError(RuntimeError):
@@ -423,6 +443,78 @@ class NfcReader:
             time.sleep(0.05)
             readback = self._read_blocks(start_block, BLOCKS_PER_SECTOR)
             ok = readback == new_data
+            (sectors_ok if ok else sectors_failed).append(sector)
+            if progress is not None:
+                progress(sector, ok)
+        return {"ok": not sectors_failed, "sectors_ok": sectors_ok, "sectors_failed": sectors_failed}
+
+    # ---- full-card dump / restore / key discovery ------------------------------
+
+    def find_sector_key(self, sector: int, keys: list[bytes] | None = None) -> Optional[bytes]:
+        """Tries each key in `keys` (default COMMON_KEYS) as Key A for the
+        given sector's trailer block, authenticating with keytype=1 (normal
+        access, unlike the keytype=2 backdoor used elsewhere in this module).
+        Returns the first key that successfully reads the trailer block, or
+        None if none of them worked."""
+        keys = keys or COMMON_KEYS
+        trailer_block = sector * BLOCKS_PER_SECTOR + (BLOCKS_PER_SECTOR - 1)
+        for key in keys:
+            data = self._read_blocks(trailer_block, 1, key_a=key, key_b=key, keytype=1)
+            if data is not None and len(data) == 16:
+                return key
+        return None
+
+    def dump_card_1k(self, keys: list[bytes] | None = None, progress=None) -> dict:
+        """Reads every block of a MIFARE Classic 1K card (16 sectors x 4
+        blocks = 64 blocks), trying the backdoor (keytype=2, all-zero keys)
+        first for each sector and falling back to a key-dictionary search
+        (find_sector_key) when that fails.
+
+        `progress`, if given, is called as progress(sector_index, ok: bool,
+        key_used: bytes | None) after each sector.
+
+        Returns {"ok": bool, "sectors": {idx: {"blocks": bytes64, "key": bytes|None}},
+        "sectors_failed": [...]}. A sector that could not be read at all is
+        omitted from "sectors" and listed in "sectors_failed"."""
+        sectors: dict[int, dict] = {}
+        sectors_failed: list[int] = []
+        for sector in range(MIFARE_1K_SECTOR_COUNT):
+            start_block = sector * BLOCKS_PER_SECTOR
+            data = self._read_blocks(start_block, BLOCKS_PER_SECTOR)
+            key_used: Optional[bytes] = ZERO_KEY if data is not None else None
+            if data is None:
+                key_used = self.find_sector_key(sector)
+                if key_used is not None:
+                    data = self._read_blocks(start_block, BLOCKS_PER_SECTOR, key_a=key_used, key_b=key_used, keytype=1)
+            ok = data is not None and len(data) == BLOCKS_PER_SECTOR * 16
+            if ok:
+                sectors[sector] = {"blocks": data, "key": key_used}
+            else:
+                sectors_failed.append(sector)
+            if progress is not None:
+                progress(sector, ok, key_used)
+        return {"ok": not sectors_failed, "sectors": sectors, "sectors_failed": sectors_failed}
+
+    def restore_card_1k(self, sectors: dict[int, dict], progress=None) -> dict:
+        """Writes back a dump produced by dump_card_1k(). Block 0 (inside
+        sector 0) is skipped if the destination card's UID differs, since a
+        magic card's block 0 is written via write_block0() (which has its
+        own keytype fallback/verification) -- this only restores sectors'
+        data blocks and trailers. Returns the same shape as erase_mifare_classic_1k."""
+        sectors_ok: list[int] = []
+        sectors_failed: list[int] = []
+        for sector in sorted(sectors):
+            entry = sectors[sector]
+            start_block = sector * BLOCKS_PER_SECTOR
+            data = entry["blocks"]
+            if sector == 0:
+                current = self.read_block0()
+                if current is not None:
+                    data = current + data[16:]
+            self._write_blocks(start_block, data)
+            time.sleep(0.05)
+            readback = self._read_blocks(start_block, BLOCKS_PER_SECTOR)
+            ok = readback == data
             (sectors_ok if ok else sectors_failed).append(sector)
             if progress is not None:
                 progress(sector, ok)

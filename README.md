@@ -26,12 +26,34 @@ executable itself was never decompiled or run by any code in this repo.**
   (`FF FF FF FF FF FF`), using backdoor access so it works regardless of
   the card's current keys. Requires typing `ERASE` to confirm.
 - **Card library**: save/restore/rename/delete named card identities to a
-  local file, with export/import for backup or moving to another PC.
+  local file, with export/import (JSON) or **export to CSV** for backup or
+  moving to another PC, plus a **print-friendly label sheet** for a quick
+  visual reference of every saved card.
+- **Full card dump & restore**: reads all 16 sectors (not just the UID
+  block), trying backdoor access first and falling back to a small
+  dictionary of common MIFARE Classic keys per sector -- so you can see
+  which key each sector actually uses, and restore a card's entire memory
+  layout, not just its UID. A library entry can optionally include the full
+  dump for complete restore later.
+- **Raw block editor**: read or write any single 16-byte block directly,
+  with your choice of key and access mode (backdoor or normal).
+- **Batch Clone Mode**: after reading a source card once, stamp its UID onto
+  card after card automatically as you swap them in, without re-clicking
+  "Write" each time.
 - **Live Watch**: a background loop that logs a card's UID the moment it's
   placed on or removed from the reader, no clicking required.
-- Tabbed UI (Read & Clone / Card Library / Log), dark mode, a persistent
-  result banner, confirm-before-write dialogs on every destructive action,
-  and a timestamped log.
+- **System tray**: optionally minimize to the tray instead of the taskbar,
+  with a popup notification when Live Watch detects a card.
+- **Card-type badge**: an at-a-glance pill showing the detected card type
+  (MIFARE Classic 1K/4K, Ultralight/NTAG, unknown) next to the connection
+  status.
+- **Multi-language UI**: English, Español, Français, Deutsch, 中文 -- pick
+  one from the dropdown in the header (takes effect on next launch).
+- **Configurable VID/PID**: point the tool at a differently-badged reader
+  from the same vendor family via Settings, without editing source.
+- Tabbed UI (Read & Clone / Card Library / Full Dump & Keys / Block Editor /
+  Log), dark mode, a persistent result banner, confirm-before-write dialogs
+  on every destructive action, and a timestamped log.
 
 | Card Library tab | Light mode |
 |---|---|
@@ -140,19 +162,31 @@ See `nfc_protocol.py` for the full annotated implementation.
 - Only MIFARE Classic / magic-card UID flows are implemented. NTAG,
   Ultralight, and 125 kHz LF cards (all mentioned in the vendor's manual)
   are untouched — no tag of those types was available to capture against.
-- Erase/format only supports MIFARE Classic **1K** (16 sectors × 4 blocks).
-  4K cards' larger sectors (32+, 16 blocks each) aren't handled.
-- Writing arbitrary data blocks outside of block 0 or the erase routine is
-  unverified — reading non-zero block indices returned synthetic/echoed
-  data rather than real memory in earlier testing on at least one card.
+- Erase/format, full dump, and full restore only support MIFARE Classic
+  **1K** (16 sectors × 4 blocks). 4K cards' larger sectors (32+, 16 blocks
+  each) aren't handled.
+- The full-dump key dictionary only knows a handful of published common
+  MIFARE Classic keys — a sector using a truly custom key will show as
+  "unknown" and won't be read.
+- The system tray and full-dump/restore/block-editor/batch-clone features
+  were built and unit-tested against a simulated card, but not yet run
+  against real hardware in this pass — treat them as implemented-but-unverified
+  until confirmed on a physical card/reader.
+- Writing arbitrary data blocks outside of block 0 or the erase/restore
+  routines is otherwise unverified — reading non-zero block indices returned
+  synthetic/echoed data rather than real memory in earlier testing on at
+  least one card.
 
 ## Project layout
 
 ```
-nfc_protocol.py   Low-level HID protocol driver (reads, writes, erase)
+nfc_protocol.py   Low-level HID protocol driver (reads, writes, erase, full dump/restore)
 nfc_gui.py        Tkinter GUI
-card_library.py   JSON-backed save/restore/export/import of card identities
-app_settings.py   Persisted dark-mode + window-geometry settings
+card_library.py   JSON-backed save/restore/export/import/CSV/label-sheet for card identities
+app_settings.py   Persisted dark-mode + language + window-geometry + tray settings
+device_config.py  Optional VID/PID override (device_config.json)
+i18n.py           Multi-language UI strings
+app_tray.py       Optional system tray icon (pystray)
 nfc_cli.py        Minimal CLI smoke test
 app_icon.ico       App icon (generated with Pillow)
 screenshots/      README screenshots

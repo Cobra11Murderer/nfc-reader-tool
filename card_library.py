@@ -16,6 +16,7 @@ Stored as plain JSON next to this program. Each entry holds:
 """
 from __future__ import annotations
 
+import csv
 import json
 import os
 import sys
@@ -60,7 +61,16 @@ def add_entry(
     block0: bytes,
     sector0: Optional[bytes] = None,
     path: str = DEFAULT_PATH,
+    full_dump: Optional[dict] = None,
 ) -> dict:
+    """`full_dump`, if given, is the {sector_index: {"blocks": bytes64, "key":
+    bytes|None}} shape returned by NfcReader.dump_card_1k() -- stored so the
+    whole card (not just block 0) can be restored later with
+    restore_card_1k(). Keys are stored as hex since they're needed to re-auth
+    sectors that use a non-default key; this is kept local, never exported
+    accidentally (export_library includes it too, since it's the only way an
+    export can be restored in full -- treat exported files like the original
+    card)."""
     entries = load_library(path)
     entry = {
         "name": name,
@@ -68,10 +78,31 @@ def add_entry(
         "block0_hex": block0.hex(),
         "sector0_hex": sector0.hex() if sector0 else None,
         "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "full_dump": _dump_to_json(full_dump) if full_dump else None,
     }
     entries.append(entry)
     save_library(entries, path)
     return entry
+
+
+def _dump_to_json(dump: dict) -> dict:
+    return {
+        str(sector): {
+            "blocks": info["blocks"].hex(),
+            "key": info["key"].hex() if info.get("key") else None,
+        }
+        for sector, info in dump.items()
+    }
+
+
+def dump_from_json(raw: dict) -> dict:
+    return {
+        int(sector): {
+            "blocks": bytes.fromhex(info["blocks"]),
+            "key": bytes.fromhex(info["key"]) if info.get("key") else None,
+        }
+        for sector, info in raw.items()
+    }
 
 
 def delete_entry(index: int, path: str = DEFAULT_PATH) -> None:
@@ -99,6 +130,58 @@ def export_library(dest_path: str, path: str = DEFAULT_PATH) -> int:
     with open(dest_path, "w", encoding="utf-8") as f:
         json.dump(entries, f, indent=2)
     return len(entries)
+
+
+def export_csv(dest_path: str, path: str = DEFAULT_PATH) -> int:
+    """Writes name/UID/saved-date/has-full-dump columns to a CSV file --
+    handy for sharing a batch of card names without the raw key material a
+    JSON export carries. Returns the number of rows written."""
+    entries = load_library(path)
+    with open(dest_path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["name", "uid", "saved_at", "has_full_dump"])
+        for entry in entries:
+            writer.writerow([entry["name"], entry["uid"], entry["saved_at"], bool(entry.get("full_dump"))])
+    return len(entries)
+
+
+def render_labels_html(path: str = DEFAULT_PATH, title: str = "Card Library") -> str:
+    """Builds a simple print-friendly HTML page, one label per card, for
+    printing or saving as a quick visual reference sheet. Returns the HTML
+    as a string (caller decides where to write it)."""
+    entries = load_library(path)
+    cards_html = []
+    for entry in entries:
+        cards_html.append(
+            "<div class='label'>"
+            f"<div class='name'>{_escape(entry['name'])}</div>"
+            f"<div class='uid'>UID {_escape(entry['uid'])}</div>"
+            f"<div class='date'>saved {_escape(entry['saved_at'])}</div>"
+            "</div>"
+        )
+    return (
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        f"<title>{_escape(title)}</title>"
+        "<style>"
+        "body{font-family:Segoe UI,Arial,sans-serif;margin:24px;}"
+        "h1{font-size:16px;}"
+        ".sheet{display:flex;flex-wrap:wrap;gap:12px;}"
+        ".label{border:1px solid #888;border-radius:8px;padding:10px 14px;width:220px;}"
+        ".name{font-weight:bold;font-size:14px;margin-bottom:4px;}"
+        ".uid{font-family:Consolas,monospace;font-size:12px;}"
+        ".date{font-size:10px;color:#666;margin-top:4px;}"
+        "@media print{h1{display:none;} body{margin:0;}}"
+        "</style></head><body>"
+        f"<h1>{_escape(title)} ({len(entries)} card(s))</h1>"
+        f"<div class='sheet'>{''.join(cards_html) or '<p>No cards saved yet.</p>'}</div>"
+        "</body></html>"
+    )
+
+
+def _escape(text: str) -> str:
+    return (
+        str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+    )
 
 
 def import_library(src_path: str, path: str = DEFAULT_PATH) -> int:

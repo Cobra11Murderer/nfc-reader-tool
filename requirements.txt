@@ -1,3 +1,4 @@
 hidapi
 pyinstaller
 pillow
+pystray
