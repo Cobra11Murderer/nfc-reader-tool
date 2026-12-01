@@ -48,7 +48,16 @@ executable itself was never decompiled or run by any code in this repo.**
   (MIFARE Classic 1K/4K, Ultralight/NTAG, unknown) next to the connection
   status.
 - **Multi-language UI**: English, Español, Français, Deutsch, 中文 -- pick
-  one from the dropdown in the header (takes effect on next launch).
+  one from the dropdown in the header. Covers the main UI chrome (titles,
+  buttons, tab/section labels); dialogs and log lines are still English.
+  Takes effect on next launch.
+- **One-click update**: "Check for Updates" can download the new installer
+  and launch it directly, instead of just opening the releases page (only
+  when running as the built exe, and only if the release has an installer
+  attached).
+- **File logging**: everything in the Log tab is also written to a small
+  rotating `nfc_reader_tool.log` next to the exe, so a session's history
+  survives after the window closes.
 - **Configurable VID/PID**: point the tool at a differently-badged reader
   from the same vendor family via Settings, without editing source.
 - Tabbed UI (Read & Clone / Card Library / Full Dump & Keys / Block Editor /
@@ -116,6 +125,11 @@ writable folder.
 ISCC.exe installer.iss
 ```
 Produces `installer_output/NFC-Reader-Tool-Setup.exe`.
+
+**CI**: pushing a `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml),
+which builds both artifacts on a clean Windows runner and attaches them to
+a GitHub Release automatically -- the steps above are for local/manual
+builds, not required for a release.
 
 ## The reverse-engineered protocol
 
@@ -190,4 +204,5 @@ app_tray.py       Optional system tray icon (pystray)
 nfc_cli.py        Minimal CLI smoke test
 app_icon.ico       App icon (generated with Pillow)
 screenshots/      README screenshots
+.github/workflows/release.yml   CI build + release on a pushed version tag
 ```

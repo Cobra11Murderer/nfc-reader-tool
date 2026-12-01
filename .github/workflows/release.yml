@@ -1,0 +1,65 @@
+name: Build and release
+
+# Builds the portable .exe and the Inno Setup installer on Windows and
+# attaches both to a GitHub Release, whenever a version tag (v1.2.3 style)
+# is pushed. Keeps the release artifacts reproducible from source instead
+# of depending on a manual local build.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Build portable exe
+        run: |
+          pyinstaller --onefile --windowed --name "NFC Reader Tool" --icon app_icon.ico --add-data "app_icon.ico;." --distpath dist --workpath build nfc_gui.py
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Build installer
+        run: |
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
+
+      - name: Verify artifacts exist
+        run: |
+          if (!(Test-Path "dist\NFC Reader Tool.exe")) { throw "portable exe missing" }
+          if (!(Test-Path "installer_output\NFC-Reader-Tool-Setup.exe")) { throw "installer missing" }
+
+      - name: Rename portable exe for release
+        run: Copy-Item "dist\NFC Reader Tool.exe" "dist\NFC Reader Tool (portable).exe"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nfc-reader-tool-build
+          path: |
+            dist/NFC Reader Tool (portable).exe
+            installer_output/NFC-Reader-Tool-Setup.exe
+
+      - name: Create/update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/NFC Reader Tool (portable).exe
+            installer_output/NFC-Reader-Tool-Setup.exe
+          generate_release_notes: true

@@ -10,8 +10,12 @@ identities to a local library file.
 from __future__ import annotations
 
 import json
+import logging
+import logging.handlers
 import os
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -50,8 +54,10 @@ def _parse_version(text: str) -> tuple[int, ...]:
 
 def check_for_update(timeout: float = 5.0) -> dict | None:
     """Hits the GitHub Releases API once. Returns a dict with 'tag', 'url',
-    'is_newer' on success, or None if the check itself failed (no internet,
-    rate-limited, etc -- never raises)."""
+    'is_newer', and (when found) 'installer_url' pointing at the release's
+    installer .exe asset, so the caller can offer a one-click download +
+    install instead of just opening the releases page. Returns None if the
+    check itself failed (no internet, rate-limited, etc -- never raises)."""
     try:
         req = urllib.request.Request(
             RELEASES_API_URL,
@@ -64,9 +70,64 @@ def check_for_update(timeout: float = 5.0) -> dict | None:
         if not tag:
             return None
         is_newer = _parse_version(tag) > _parse_version(APP_VERSION)
-        return {"tag": tag, "url": url, "is_newer": is_newer}
+        installer_url = None
+        for asset in data.get("assets", []):
+            name = asset.get("name", "")
+            if "setup" in name.lower() and name.lower().endswith(".exe"):
+                installer_url = asset.get("browser_download_url")
+                break
+        return {"tag": tag, "url": url, "is_newer": is_newer, "installer_url": installer_url}
     except Exception:
         return None
+
+
+def download_file(url: str, dest_path: str, on_progress=None, timeout: float = 30.0) -> None:
+    """Streams url to dest_path. `on_progress`, if given, is called as
+    on_progress(downloaded_bytes, total_bytes_or_None) periodically."""
+    req = urllib.request.Request(url, headers={"User-Agent": "nfc-reader-tool-update-check"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        total = resp.length
+        downloaded = 0
+        with open(dest_path, "wb") as f:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                f.write(chunk)
+                downloaded += len(chunk)
+                if on_progress is not None:
+                    on_progress(downloaded, total)
+
+
+def _app_dir() -> str:
+    """The folder the exe/script lives in -- same place app_settings.json
+    and card_library.json are written, so the log sits alongside them."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _setup_file_logging() -> logging.Logger:
+    """A small rotating log file (1 MB x 3 backups) capturing everything
+    that goes through the on-screen Log tab, so a session's history survives
+    after the window is closed -- handy for after-the-fact troubleshooting.
+    Never raises; if the log file can't be created (e.g. read-only folder),
+    logging is just silently disabled."""
+    logger = logging.getLogger("nfc_reader_tool")
+    logger.setLevel(logging.INFO)
+    try:
+        path = os.path.join(_app_dir(), "nfc_reader_tool.log")
+        handler = logging.handlers.RotatingFileHandler(
+            path, maxBytes=1_000_000, backupCount=3, encoding="utf-8"
+        )
+        handler.setFormatter(logging.Formatter("%(asctime)s  %(message)s", "%Y-%m-%d %H:%M:%S"))
+        logger.addHandler(handler)
+    except OSError:
+        pass
+    return logger
+
+
+FILE_LOGGER = _setup_file_logging()
 
 
 def _resource_path(name: str) -> str:
@@ -152,7 +213,7 @@ class App(tk.Tk):
         title_box = tk.Frame(header)
         title_box.pack(side="left")
         self._title_label = tk.Label(
-            title_box, text="\U0001F4E1  NFC Reader Tool", font=("Segoe UI", 16, "bold")
+            title_box, text=f"\U0001F4E1  {i18n.tr('app_title')}", font=("Segoe UI", 16, "bold")
         )
         self._title_label.pack(anchor="w")
         self._subtitle_label = tk.Label(
@@ -180,21 +241,21 @@ class App(tk.Tk):
         toggles.pack(side="top", anchor="e", pady=(8, 0))
         self.dark_mode_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(
-            toggles, text="Dark Mode", variable=self.dark_mode_var, command=self.on_toggle_dark_mode
+            toggles, text=i18n.tr("dark_mode"), variable=self.dark_mode_var, command=self.on_toggle_dark_mode
         ).pack(side="left", padx=(0, 10))
         self.watch_var = tk.BooleanVar(value=False)
         self.watch_check = ttk.Checkbutton(
-            toggles, text="Live Watch", variable=self.watch_var, command=self.on_toggle_watch,
+            toggles, text=i18n.tr("live_watch"), variable=self.watch_var, command=self.on_toggle_watch,
             state="disabled",
         )
         self.watch_check.pack(side="left", padx=(10, 0))
 
         ttk.Button(
-            toggles, text="\U0001F504 Check for Updates", command=self.on_check_updates,
+            toggles, text=f"\U0001F504 {i18n.tr('check_updates')}", command=self.on_check_updates,
         ).pack(side="left", padx=(10, 0))
 
         ttk.Button(
-            toggles, text="\U0001F49B Donate", command=self.on_donate,
+            toggles, text=f"\U0001F49B {i18n.tr('donate')}", command=self.on_donate,
         ).pack(side="left", padx=(10, 0))
 
         self._lang_codes = list(i18n.LANGUAGES.keys())
@@ -207,7 +268,7 @@ class App(tk.Tk):
         self.lang_box.bind("<<ComboboxSelected>>", self.on_change_language)
 
         ttk.Button(
-            toggles, text="⚙ Settings...", command=self.on_open_settings,
+            toggles, text=f"⚙ {i18n.tr('settings')}", command=self.on_open_settings,
         ).pack(side="left", padx=(10, 0))
 
         self.update_btn = ttk.Button(
@@ -220,19 +281,19 @@ class App(tk.Tk):
         btns = ttk.Frame(self, padding=(16, 8, 16, 8))
         btns.pack(fill="x")
 
-        self.connect_btn = ttk.Button(btns, text="\U0001F50C Connect", style="Accent.TButton", command=self.on_connect)
+        self.connect_btn = ttk.Button(btns, text=f"\U0001F50C {i18n.tr('connect')}", style="Accent.TButton", command=self.on_connect)
         self.connect_btn.pack(side="left", padx=(0, 6))
 
-        self.disconnect_btn = ttk.Button(btns, text="⏏ Disconnect", command=self.on_disconnect, state="disabled")
+        self.disconnect_btn = ttk.Button(btns, text=f"⏏ {i18n.tr('disconnect')}", command=self.on_disconnect, state="disabled")
         self.disconnect_btn.pack(side="left", padx=6)
 
-        self.read_btn = ttk.Button(btns, text="\U0001F50D Read Card", command=self.on_read, state="disabled")
+        self.read_btn = ttk.Button(btns, text=f"\U0001F50D {i18n.tr('read_card')}", command=self.on_read, state="disabled")
         self.read_btn.pack(side="left", padx=6)
 
-        self.copy_uid_btn = ttk.Button(btns, text="\U0001F4CB Copy Last UID", command=self.on_copy_last_uid, state="disabled")
+        self.copy_uid_btn = ttk.Button(btns, text=f"\U0001F4CB {i18n.tr('copy_last_uid')}", command=self.on_copy_last_uid, state="disabled")
         self.copy_uid_btn.pack(side="left", padx=6)
 
-        self.clear_btn = ttk.Button(btns, text="\U0001F9F9 Clear Log", command=self.on_clear)
+        self.clear_btn = ttk.Button(btns, text=f"\U0001F9F9 {i18n.tr('clear_log')}", command=self.on_clear)
         self.clear_btn.pack(side="left", padx=6)
 
         self.watch_status_var = tk.StringVar(value="")
@@ -262,11 +323,11 @@ class App(tk.Tk):
             "editor": editor_tab, "log": log_tab,
         }
         self._tab_buttons: dict[str, ttk.Button] = {}
-        for key, label in [
-            ("read", "Read & Clone"), ("library", "Card Library"),
-            ("dump", "Full Dump & Keys"), ("editor", "Block Editor"), ("log", "Log"),
+        for key, i18n_key in [
+            ("read", "tab_read"), ("library", "tab_library"),
+            ("dump", "tab_dump"), ("editor", "tab_editor"), ("log", "tab_log"),
         ]:
-            btn = ttk.Button(tab_bar, text=label, command=lambda k=key: self._show_tab(k))
+            btn = ttk.Button(tab_bar, text=i18n.tr(i18n_key), command=lambda k=key: self._show_tab(k))
             btn.pack(side="left", padx=(0 if key == "read" else 6, 0))
             self._tab_buttons[key] = btn
         self._active_tab = "read"
@@ -275,40 +336,37 @@ class App(tk.Tk):
             read_tab,
             padding=(0, 0, 0, 8),
             style="HintRoot.TLabel",
-            text=(
-                "Connect first, then place a tag/card on the reader and click "
-                "\"Read Card\" to read its UID and (if possible) sector 0 data."
-            ),
+            text=i18n.tr("hint_read"),
             wraplength=640,
             justify="left",
         )
         hint.pack(fill="x")
 
-        clone = ttk.LabelFrame(read_tab, text="  \U0001F9EC  Clone card number (UID)  ", padding=12)
+        clone = ttk.LabelFrame(read_tab, text=i18n.tr("clone_frame_title"), padding=12)
         clone.pack(fill="x")
 
         self.clone_read_btn = ttk.Button(
-            clone, text="1. Read Source Card", command=self.on_clone_read, state="disabled"
+            clone, text=i18n.tr("clone_step1"), command=self.on_clone_read, state="disabled"
         )
         self.clone_read_btn.grid(row=0, column=0, padx=(0, 6), pady=(0, 4), sticky="w")
 
         self.clone_write_btn = ttk.Button(
-            clone, text="2. Write to Blank Card", style="Accent.TButton", command=self.on_clone_write, state="disabled"
+            clone, text=i18n.tr("clone_step2"), style="Accent.TButton", command=self.on_clone_write, state="disabled"
         )
         self.clone_write_btn.grid(row=0, column=1, padx=6, pady=(0, 4), sticky="w")
 
         self.reset_uid_btn = ttk.Button(
-            clone, text="Reset This Card to a Fresh Blank UID", command=self.on_reset_uid, state="disabled"
+            clone, text=i18n.tr("reset_uid_btn"), command=self.on_reset_uid, state="disabled"
         )
         self.reset_uid_btn.grid(row=0, column=2, padx=6, pady=(0, 4), sticky="w")
 
         custom_row = ttk.Frame(clone)
         custom_row.grid(row=3, column=0, columnspan=3, sticky="w", pady=(10, 0))
-        ttk.Label(custom_row, text="Write a specific UID (hex, e.g. FF001234):").pack(side="left")
+        ttk.Label(custom_row, text=i18n.tr("write_uid_label")).pack(side="left")
         self.custom_uid_var = tk.StringVar()
         ttk.Entry(custom_row, textvariable=self.custom_uid_var, width=14).pack(side="left", padx=6)
         self.write_custom_uid_btn = ttk.Button(
-            custom_row, text="Write This UID", command=self.on_write_custom_uid, state="disabled"
+            custom_row, text=i18n.tr("write_uid_btn"), command=self.on_write_custom_uid, state="disabled"
         )
         self.write_custom_uid_btn.pack(side="left")
 
@@ -339,7 +397,7 @@ class App(tk.Tk):
         batch_row.grid(row=4, column=0, columnspan=3, sticky="w", pady=(10, 0))
         self.batch_var = tk.BooleanVar(value=False)
         self.batch_check = ttk.Checkbutton(
-            batch_row, text="Batch Clone Mode (stamp the stored UID onto card after card)",
+            batch_row, text=i18n.tr("batch_clone") + " (stamp the stored UID onto card after card)",
             variable=self.batch_var, command=self.on_toggle_batch, state="disabled",
         )
         self.batch_check.pack(side="left")
@@ -348,11 +406,11 @@ class App(tk.Tk):
             row=5, column=0, columnspan=3, sticky="w", pady=(2, 0)
         )
 
-        erase = ttk.LabelFrame(read_tab, text="  ⚠  Erase / format card  ", padding=12)
+        erase = ttk.LabelFrame(read_tab, text=i18n.tr("erase_frame_title"), padding=12)
         erase.pack(fill="x", pady=(10, 0))
 
         self.erase_btn = ttk.Button(
-            erase, text="\U0001F5D1 Erase This Card (MIFARE Classic 1K)",
+            erase, text=i18n.tr("erase_btn"),
             style="Danger.TButton", command=self.on_erase_card, state="disabled",
         )
         self.erase_btn.pack(anchor="w")
@@ -377,7 +435,7 @@ class App(tk.Tk):
             ),
         ).pack(fill="x", pady=(2, 0))
 
-        library = ttk.LabelFrame(library_tab, text="  \U0001F4DA  Card library  ", padding=12)
+        library = ttk.LabelFrame(library_tab, text=i18n.tr("library_frame_title"), padding=12)
         library.pack(fill="x")
 
         lib_list_frame = ttk.Frame(library)
@@ -393,33 +451,33 @@ class App(tk.Tk):
         lib_btns.pack(fill="x", pady=(8, 0))
 
         self.lib_save_btn = ttk.Button(
-            lib_btns, text="\U0001F4BE Save Current Card...", style="Accent.TButton", command=self.on_library_save, state="disabled"
+            lib_btns, text=i18n.tr("lib_save_btn"), style="Accent.TButton", command=self.on_library_save, state="disabled"
         )
         self.lib_save_btn.pack(side="left", padx=(0, 6))
 
         self.lib_restore_btn = ttk.Button(
-            lib_btns, text="♻ Restore Selected", command=self.on_library_restore, state="disabled"
+            lib_btns, text=i18n.tr("lib_restore_btn"), command=self.on_library_restore, state="disabled"
         )
         self.lib_restore_btn.pack(side="left", padx=6)
 
         self.lib_rename_btn = ttk.Button(
-            lib_btns, text="✏ Rename Selected", command=self.on_library_rename, state="disabled"
+            lib_btns, text=i18n.tr("lib_rename_btn"), command=self.on_library_rename, state="disabled"
         )
         self.lib_rename_btn.pack(side="left", padx=6)
 
         self.lib_copy_btn = ttk.Button(
-            lib_btns, text="\U0001F4CB Copy UID", command=self.on_library_copy_uid, state="disabled"
+            lib_btns, text=f"\U0001F4CB {i18n.tr('copy_uid')}", command=self.on_library_copy_uid, state="disabled"
         )
         self.lib_copy_btn.pack(side="left", padx=6)
 
         self.lib_delete_btn = ttk.Button(
-            lib_btns, text="\U0001F5D1 Delete", style="Danger.TButton", command=self.on_library_delete, state="disabled"
+            lib_btns, text=i18n.tr("lib_delete_btn"), style="Danger.TButton", command=self.on_library_delete, state="disabled"
         )
         self.lib_delete_btn.pack(side="left", padx=6)
 
         self.lib_save_full_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(
-            lib_btns, text="Include full dump", variable=self.lib_save_full_var,
+            lib_btns, text=i18n.tr("include_full_dump"), variable=self.lib_save_full_var,
         ).pack(side="left", padx=(12, 0))
 
         lib_btns2 = ttk.Frame(library)
@@ -429,15 +487,14 @@ class App(tk.Tk):
             lib_btns2, text="\U0001F4E4 Export Library...", command=self.on_library_export
         ).pack(side="left", padx=(0, 6))
         ttk.Button(
-            lib_btns2, text="\U0001F4E5 Import Library...", command=self.on_library_import
+            lib_btns2, text=i18n.tr("import_library"), command=self.on_library_import
         ).pack(side="left", padx=6)
         ttk.Button(
-            lib_btns2, text="\U0001F4CA Export CSV...", command=self.on_library_export_csv
+            lib_btns2, text=f"\U0001F4CA {i18n.tr('export_csv')}", command=self.on_library_export_csv
         ).pack(side="left", padx=6)
         ttk.Button(
-            lib_btns2, text="\U0001F5A8 Print Labels...", command=self.on_library_print_labels
+            lib_btns2, text=f"\U0001F5A8 {i18n.tr('export_labels')}", command=self.on_library_print_labels
         ).pack(side="left", padx=6)
-        # (handlers for these two live near the other library on_* methods below)
 
         self.library_details = tk.Text(
             library, height=6, font=("Consolas", 9), wrap="word", state="disabled",
@@ -465,12 +522,12 @@ class App(tk.Tk):
         dump_btns = ttk.Frame(dump_frame)
         dump_btns.pack(fill="x")
         self.dump_read_btn = ttk.Button(
-            dump_btns, text="\U0001F4E5 Read Full Card Dump", style="Accent.TButton",
+            dump_btns, text=f"\U0001F4E5 {i18n.tr('full_dump_read')}", style="Accent.TButton",
             command=self.on_dump_read, state="disabled",
         )
         self.dump_read_btn.pack(side="left", padx=(0, 6))
         self.dump_restore_btn = ttk.Button(
-            dump_btns, text="\U0001F4E4 Restore Dump to Card", command=self.on_dump_restore, state="disabled",
+            dump_btns, text=f"\U0001F4E4 {i18n.tr('full_dump_restore')}", command=self.on_dump_restore, state="disabled",
         )
         self.dump_restore_btn.pack(side="left", padx=6)
         self.dump_save_lib_btn = ttk.Button(
@@ -744,11 +801,13 @@ class App(tk.Tk):
             self._recolor_plain_tree(child, bg, fg)
 
     def _log(self, text: str) -> None:
+        clean = text.rstrip(chr(10))
         stamp = time.strftime("%H:%M:%S")
         self.log.configure(state="normal")
-        self.log.insert("end", f"[{stamp}] {text.rstrip(chr(10))}\n")
+        self.log.insert("end", f"[{stamp}] {clean}\n")
         self.log.see("end")
         self.log.configure(state="disabled")
+        FILE_LOGGER.info(clean)
 
     def _remember_uid(self, uid: str | None) -> None:
         if uid:
@@ -900,9 +959,40 @@ class App(tk.Tk):
         threading.Thread(target=work, daemon=True).start()
 
     def on_open_update(self) -> None:
-        url = self._update_info.get("url", RELEASES_PAGE_URL) if self._update_info else RELEASES_PAGE_URL
+        info = self._update_info or {}
+        installer_url = info.get("installer_url")
+        if installer_url and getattr(sys, "frozen", False):
+            if messagebox.askyesno(
+                "Update Available",
+                f"Download and install {info.get('tag', 'the update')} now? "
+                "The installer will open once downloaded; this app will close "
+                "so it can be replaced.",
+            ):
+                self._download_and_run_installer(installer_url)
+                return
+        url = info.get("url", RELEASES_PAGE_URL)
         webbrowser.open(url)
         self._log("Opened the update download page in your browser.")
+
+    def _download_and_run_installer(self, installer_url: str) -> None:
+        def work():
+            try:
+                dest = os.path.join(tempfile.gettempdir(), "NFC-Reader-Tool-Setup.exe")
+                self.after(0, lambda: self._log(f"Downloading update to {dest}..."))
+
+                def progress(done, total):
+                    if total:
+                        pct = int(done * 100 / total)
+                        self.after(0, lambda: self.dump_status_var.set(f"Downloading update... {pct}%"))
+
+                download_file(installer_url, dest, on_progress=progress)
+                self.after(0, lambda: self._log("Download complete. Launching installer..."))
+                subprocess.Popen([dest])
+                self.after(300, self._on_window_close)
+            except Exception as e:
+                self.after(0, lambda: self._set_result(f"Update download failed: {e}", ok=False))
+
+        threading.Thread(target=work, daemon=True).start()
 
     # ---- live watch -----------------------------------------------------------
 
