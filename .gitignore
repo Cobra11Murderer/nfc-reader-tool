@@ -1,0 +1,13 @@
+# Build artifacts
+build/
+dist/
+*.spec
+__pycache__/
+*.pyc
+
+# Runtime data -- personal card data / local prefs, not source
+card_library.json
+app_settings.json
+
+# Logs
+*.log
