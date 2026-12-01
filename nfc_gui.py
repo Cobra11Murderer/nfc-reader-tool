@@ -107,8 +107,8 @@ class App(tk.Tk):
 
         self._settings = app_settings.load_settings()
         i18n.set_language(self._settings.get("language", "en"))
-        self.geometry(self._settings.get("geometry", "720x820"))
-        self.minsize(600, 580)
+        self.geometry(self._settings.get("geometry", "820x960"))
+        self.minsize(680, 720)
 
         try:
             self.iconbitmap(default=_resource_path("app_icon.ico"))
@@ -197,13 +197,14 @@ class App(tk.Tk):
             toggles, text="\U0001F49B Donate", command=self.on_donate,
         ).pack(side="left", padx=(10, 0))
 
-        self.lang_var = tk.StringVar(value=i18n.get_language())
-        lang_box = ttk.Combobox(
-            toggles, textvariable=self.lang_var, state="readonly", width=9,
-            values=list(i18n.LANGUAGES.keys()),
+        self._lang_codes = list(i18n.LANGUAGES.keys())
+        self.lang_display_var = tk.StringVar(value=i18n.LANGUAGES[i18n.get_language()])
+        self.lang_box = ttk.Combobox(
+            toggles, textvariable=self.lang_display_var, state="readonly", width=10,
+            values=[i18n.LANGUAGES[code] for code in self._lang_codes],
         )
-        lang_box.pack(side="left", padx=(10, 0))
-        lang_box.bind("<<ComboboxSelected>>", self.on_change_language)
+        self.lang_box.pack(side="left", padx=(10, 0))
+        self.lang_box.bind("<<ComboboxSelected>>", self.on_change_language)
 
         ttk.Button(
             toggles, text="⚙ Settings...", command=self.on_open_settings,
@@ -674,6 +675,25 @@ class App(tk.Tk):
             "TEntry", fieldbackground=p["entry_bg"], foreground=p["fg"], insertcolor=p["fg"],
             bordercolor=p["border"], lightcolor=p["entry_bg"], darkcolor=p["entry_bg"],
         )
+        style.configure(
+            "TCombobox", fieldbackground=p["entry_bg"], background=p["btn_bg"], foreground=p["fg"],
+            selectbackground=p["entry_bg"], selectforeground=p["fg"], arrowcolor=p["fg"],
+            bordercolor=p["border"], lightcolor=p["entry_bg"], darkcolor=p["entry_bg"],
+            insertcolor=p["fg"], padding=4,
+        )
+        style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", p["entry_bg"]), ("disabled", p["btn_bg"])],
+            selectbackground=[("readonly", p["entry_bg"])],
+            selectforeground=[("readonly", p["fg"])],
+            foreground=[("readonly", p["fg"]), ("disabled", p["hint_fg"])],
+            background=[("readonly", p["btn_bg"]), ("active", p["select_bg"])],
+            arrowcolor=[("disabled", p["hint_fg"])],
+        )
+        self.option_add("*TCombobox*Listbox.background", p["widget_bg"])
+        self.option_add("*TCombobox*Listbox.foreground", p["widget_fg"])
+        self.option_add("*TCombobox*Listbox.selectBackground", p["select_bg"])
+        self.option_add("*TCombobox*Listbox.selectForeground", p["select_fg"])
         style.configure("TScrollbar", background=p["btn_bg"], troughcolor=p["bg"], bordercolor=p["bg"], arrowcolor=p["fg"])
         style.configure("TProgressbar", background=p["accent"], troughcolor=p["bg"], bordercolor=p["bg"])
         style.configure("Hint.TLabel", background=p["card_bg"], foreground=p["hint_fg"])
@@ -1399,7 +1419,9 @@ class App(tk.Tk):
     # ---- settings / language / tray --------------------------------------------
 
     def on_change_language(self, event=None) -> None:
-        i18n.set_language(self.lang_var.get())
+        display = self.lang_display_var.get()
+        code = next((c for c in self._lang_codes if i18n.LANGUAGES[c] == display), "en")
+        i18n.set_language(code)
         self._settings["language"] = i18n.get_language()
         app_settings.save_settings(self._settings)
         messagebox.showinfo(

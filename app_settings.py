@@ -19,7 +19,7 @@ DEFAULT_PATH = _default_path()
 
 DEFAULTS = {
     "dark_mode": False,
-    "geometry": "720x820",
+    "geometry": "820x960",
     "language": "en",
     "minimize_to_tray": False,
 }
