@@ -68,8 +68,16 @@ python nfc_cli.py info   # ping + firmware version
 python nfc_cli.py read   # read whatever card is on the reader
 ```
 
-## Build a portable .exe
+## Install
 
+Grab the latest from [**Releases**](../../releases/latest):
+- **`NFC-Reader-Tool-Setup.exe`** — a proper installer (Start Menu + optional
+  desktop shortcut, clean uninstall, no admin rights needed).
+- **`NFC Reader Tool.exe`** — the bare portable build, no installation.
+
+## Build it yourself
+
+**Portable .exe:**
 ```bash
 pyinstaller --onefile --windowed --name "NFC Reader Tool" --icon app_icon.ico --add-data "app_icon.ico;." --distpath dist --workpath build nfc_gui.py
 ```
@@ -79,6 +87,13 @@ dependency — `hidapi`'s compiled extension ships self-contained, no extra
 DLL needed. The exe creates `card_library.json` and `app_settings.json`
 next to itself the first time those features are used, so keep it in a
 writable folder.
+
+**Installer** (needs the portable .exe built first, and
+[Inno Setup](https://jrsoftware.org/isinfo.php)):
+```bash
+ISCC.exe installer.iss
+```
+Produces `installer_output/NFC-Reader-Tool-Setup.exe`.
 
 ## The reverse-engineered protocol
 

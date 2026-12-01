@@ -4,6 +4,7 @@ dist/
 *.spec
 __pycache__/
 *.pyc
+installer_output/
 
 # Runtime data -- personal card data / local prefs, not source
 card_library.json
