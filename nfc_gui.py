@@ -9,23 +9,61 @@ identities to a local library file.
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import threading
 import time
 import tkinter as tk
+import urllib.request
 import webbrowser
 from tkinter import ttk, scrolledtext, simpledialog, messagebox, filedialog
 
 import app_settings
 import card_library
 from nfc_protocol import NfcReader, NfcDeviceError, parse_card_info
+from version import __version__ as APP_VERSION
 
 DONATE_URL = (
     "https://www.paypal.com/donate/?business=XVM2FPJGKNFW6&no_recurring=0"
     "&item_name=Thank+you+for+your+support.+This+will+inspire+me+to+continue"
     "+working+to+add+more+programs+and+features&currency_code=USD"
 )
+
+GITHUB_REPO = "Cobra11Murderer/nfc-reader-tool"
+RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
+
+
+def _parse_version(text: str) -> tuple[int, ...]:
+    """'v1.2.0' / '1.2.0' -> (1, 2, 0); non-numeric parts are dropped."""
+    text = text.strip().lstrip("vV")
+    parts = []
+    for p in text.split("."):
+        digits = "".join(ch for ch in p if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    return tuple(parts) or (0,)
+
+
+def check_for_update(timeout: float = 5.0) -> dict | None:
+    """Hits the GitHub Releases API once. Returns a dict with 'tag', 'url',
+    'is_newer' on success, or None if the check itself failed (no internet,
+    rate-limited, etc -- never raises)."""
+    try:
+        req = urllib.request.Request(
+            RELEASES_API_URL,
+            headers={"User-Agent": "nfc-reader-tool-update-check", "Accept": "application/vnd.github+json"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.load(resp)
+        tag = data.get("tag_name", "")
+        url = data.get("html_url") or RELEASES_PAGE_URL
+        if not tag:
+            return None
+        is_newer = _parse_version(tag) > _parse_version(APP_VERSION)
+        return {"tag": tag, "url": url, "is_newer": is_newer}
+    except Exception:
+        return None
 
 
 def _resource_path(name: str) -> str:
@@ -82,6 +120,7 @@ class App(tk.Tk):
         self._last_uid: str | None = None
         self._watch_stop = threading.Event()
         self._watch_thread: threading.Thread | None = None
+        self._update_info: dict | None = None
 
         self._build_ui()
         self._set_status("Not connected", ok=None)
@@ -89,6 +128,7 @@ class App(tk.Tk):
         self.dark_mode_var.set(bool(self._settings.get("dark_mode", False)))
         self._apply_theme(self.dark_mode_var.get())
         self.protocol("WM_DELETE_WINDOW", self._on_window_close)
+        self._check_updates_on_startup()
 
     # ---- UI ---------------------------------------------------------------
 
@@ -104,7 +144,7 @@ class App(tk.Tk):
         )
         self._title_label.pack(anchor="w")
         self._subtitle_label = tk.Label(
-            title_box, text="CYBDZKJ-BSJ / TCC-TSY-TBY reader", font=("Segoe UI", 9)
+            title_box, text=f"CYBDZKJ-BSJ / TCC-TSY-TBY reader  --  v{APP_VERSION}", font=("Segoe UI", 9)
         )
         self._subtitle_label.pack(anchor="w")
 
@@ -131,8 +171,17 @@ class App(tk.Tk):
         self.watch_check.pack(side="left", padx=(10, 0))
 
         ttk.Button(
+            toggles, text="\U0001F504 Check for Updates", command=self.on_check_updates,
+        ).pack(side="left", padx=(10, 0))
+
+        ttk.Button(
             toggles, text="\U0001F49B Donate", command=self.on_donate,
         ).pack(side="left", padx=(10, 0))
+
+        self.update_btn = ttk.Button(
+            right_box, text="⬆ Update Available", style="Accent.TButton", command=self.on_open_update,
+        )
+        # hidden until a newer release is actually found
 
         self.progress = ttk.Progressbar(self, mode="indeterminate")
 
@@ -600,6 +649,54 @@ class App(tk.Tk):
     def on_donate(self) -> None:
         webbrowser.open(DONATE_URL)
         self._log("Opened the donate page in your browser.")
+
+    # ---- update checking --------------------------------------------------------
+
+    def _check_updates_on_startup(self) -> None:
+        def work():
+            info = check_for_update()
+            if info and info["is_newer"]:
+                self.after(0, lambda: self._show_update_available(info))
+            elif info:
+                self.after(0, lambda: self._log(f"Up to date (v{APP_VERSION})."))
+            # a failed check (info is None) stays silent on startup -- no internet
+            # or GitHub unreachable shouldn't nag the user every launch
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_update_available(self, info: dict) -> None:
+        self._update_info = info
+        self.update_btn.configure(text=f"⬆ Update Available ({info['tag']})")
+        self.update_btn.pack(side="top", anchor="e", pady=(6, 0))
+        self._log(f"A newer version is available: {info['tag']} -- {info['url']}")
+
+    def on_check_updates(self) -> None:
+        def work():
+            info = check_for_update()
+            if info is None:
+                self.after(0, lambda: messagebox.showwarning(
+                    "Check for Updates",
+                    "Couldn't check for updates -- no internet connection, or GitHub is unreachable.",
+                ))
+            elif info["is_newer"]:
+                self.after(0, lambda: self._show_update_available(info))
+                self.after(0, lambda: messagebox.showinfo(
+                    "Update Available",
+                    f"A newer version is available: {info['tag']} (you have v{APP_VERSION}).\n\n"
+                    "Click the \"Update Available\" button, top right, to open the download page.",
+                ))
+            else:
+                self.after(0, lambda: messagebox.showinfo(
+                    "Check for Updates", f"You're up to date (v{APP_VERSION})."
+                ))
+
+        self._log("Checking for updates...")
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_open_update(self) -> None:
+        url = self._update_info.get("url", RELEASES_PAGE_URL) if self._update_info else RELEASES_PAGE_URL
+        webbrowser.open(url)
+        self._log("Opened the update download page in your browser.")
 
     # ---- live watch -----------------------------------------------------------
 
